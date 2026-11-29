@@ -849,6 +849,12 @@ port list.
 - VLAN on the mesh uplink (`vwireap<N>.<vid>`).
 - VLAN on a secondary cable port (`eth1.<vid>`).
 - Per-client VLANs from RADIUS.
+- Tagged VLAN 1 on downlink ports (kept untagged on `br-lan` with a note).
+- Older OpenWrt releases that use legacy `network.lan.ifname='br-lan'` or
+  `swconfig` instead of DSA `bridge-vlan` (skipped with a note).
+- Older UniFi Network controller versions that do not emit the
+  `switch.vlan.*` / `switch.port.*` `system_cfg` keys verified on Network
+  11.0.99.
 
 ## Guest WLANs and the guest portal
 
