@@ -786,9 +786,10 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	}
 	time.Sleep(wait)
 	// A network reload drops the SSH session: three more looks. A WLAN that
-	// is still starting (hostapd choosing a channel) gets up to a minute more.
+	// is still starting (hostapd choosing a channel, e.g. dual-band ACS) gets
+	// up to 2.5 minutes more, leaving headroom before the 5-minute rollback.
 	ok, starting, why := ap.WifiHealth()
-	for try := 0; !ok && (try < 3 || starting && try < 9); try++ {
+	for try := 0; !ok && (try < 3 || starting && try < 15); try++ {
 		time.Sleep(10 * time.Second)
 		ok, starting, why = ap.WifiHealth()
 	}

@@ -293,7 +293,9 @@ func wifiStatusOK(js []byte) (bool, string) {
 //     the interface yet: starting.
 //   - hostapd says anything else (DISABLED, UNINITIALIZED): not on the air.
 //   - hostapd has no answer for it (no ubus object under that name): the
-//     kernel's interface must be an AP on a channel.
+//     kernel's interface must be an AP on a channel, unless another AP BSS on
+//     the same radio is in DFS (sibling BSSes are started after CAC finishes:
+//     fine) or in ACS / HT_SCAN / COUNTRY_UPDATE (still starting).
 //
 // Output without the hostapd and iw parts (only the status JSON) checks the
 // radios alone.
@@ -346,6 +348,23 @@ func wifiHealth(out []byte) (ok, starting bool, why string) {
 		if !probed {
 			continue
 		}
+		// On multi-BSS radios, hostapd registers secondary BSSes only after the
+		// primary BSS finishes ACS / HT_SCAN / COUNTRY_UPDATE / DFS CAC.
+		var radioDFS bool
+		var radioStarting string
+		for _, i := range r.Interfaces {
+			if i.Config.Mode != "ap" || i.Ifname == "" {
+				continue
+			}
+			switch st := state[i.Ifname]; st {
+			case "DFS":
+				radioDFS = true
+			case "ACS", "HT_SCAN", "COUNTRY_UPDATE":
+				if radioStarting == "" {
+					radioStarting = st
+				}
+			}
+		}
 		for _, i := range r.Interfaces {
 			if i.Config.Mode != "ap" {
 				continue
@@ -358,7 +377,11 @@ func wifiHealth(out []byte) (ok, starting bool, why string) {
 				wait = append(wait, i.Ifname+" ("+st+")")
 			case st != "":
 				off = append(off, i.Ifname+" ("+st+")")
-			case !onAir[i.Ifname]:
+			case onAir[i.Ifname]:
+			case radioStarting != "":
+				wait = append(wait, i.Ifname+" (waiting on "+radioStarting+")")
+			case radioDFS:
+			default:
 				off = append(off, i.Ifname+" (no channel)")
 			}
 		}

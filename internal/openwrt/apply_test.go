@@ -262,3 +262,87 @@ func TestWifiHealthBSS(t *testing.T) {
 		}
 	}
 }
+
+func TestWifiHealthMultiBSSDfsAcs(t *testing.T) {
+	status := `{"radio0":{"up":true,"disabled":false,"interfaces":[` +
+		`{"ifname":"phy0-ap0","config":{"mode":"ap"}},` +
+		`{"ifname":"phy0-ap1","config":{"mode":"ap"}}]},` +
+		`"radio1":{"up":true,"disabled":false,"interfaces":[` +
+		`{"ifname":"phy1-ap0","config":{"mode":"ap"}},` +
+		`{"ifname":"phy1-ap1","config":{"mode":"ap"}},` +
+		`{"ifname":"phy1-ap2","config":{"mode":"ap"}}]}}`
+	iwRadio0Up := "phy#0\n\tInterface phy0-ap0\n\t\ttype AP\n\t\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz\n" +
+		"\tInterface phy0-ap1\n\t\ttype AP\n\t\tchannel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz\n" +
+		"phy#1\n\tInterface phy1-ap0\n\t\ttype AP\n\t\ttxpower 20.00 dBm\n"
+	probe := func(hostapd, iw string) []byte {
+		return []byte(status + "\n=== hostapd\n" + hostapd + "=== iw\n" + iw)
+	}
+	for _, c := range []struct {
+		name         string
+		out          []byte
+		ok, starting bool
+		why          string
+	}{
+		{
+			name:     "primary in DFS with unstarted sibling BSSes",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 DFS\n", iwRadio0Up),
+			ok:       true,
+			starting: false,
+			why:      "2 radios ok",
+		},
+		{
+			name:     "primary in ACS with unstarted sibling BSSes",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 ACS\n", iwRadio0Up),
+			ok:       false,
+			starting: true,
+			why:      "phy1-ap1 (waiting on ACS)",
+		},
+		{
+			name:     "primary in HT_SCAN with unstarted sibling BSSes",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 HT_SCAN\n", iwRadio0Up),
+			ok:       false,
+			starting: true,
+			why:      "phy1-ap1 (waiting on HT_SCAN)",
+		},
+		{
+			name:     "primary in COUNTRY_UPDATE with unstarted sibling BSSes",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 COUNTRY_UPDATE\n", iwRadio0Up),
+			ok:       false,
+			starting: true,
+			why:      "phy1-ap1 (waiting on COUNTRY_UPDATE)",
+		},
+		{
+			name:     "primary ENABLED with missing sibling BSS still fails",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 ENABLED\n", iwRadio0Up),
+			ok:       false,
+			starting: false,
+			why:      "phy1-ap1 (no channel)",
+		},
+		{
+			name:     "primary in DFS with sibling explicitly DISABLED still fails",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 DFS\nhostapd.phy1-ap1 DISABLED\n", iwRadio0Up),
+			ok:       false,
+			starting: false,
+			why:      "phy1-ap1 (DISABLED)",
+		},
+		{
+			name:     "primary in ACS with sibling explicitly UNINITIALIZED still fails",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy0-ap1 ENABLED\nhostapd.phy1-ap0 ACS\nhostapd.phy1-ap1 UNINITIALIZED\n", iwRadio0Up),
+			ok:       false,
+			starting: false,
+			why:      "phy1-ap1 (UNINITIALIZED)",
+		},
+		{
+			name:     "DFS on radio1 does not mask broken sibling on radio0",
+			out:      probe("hostapd.phy0-ap0 ENABLED\nhostapd.phy1-ap0 DFS\n", "phy#0\n\tInterface phy0-ap0\n\t\ttype AP\n\t\tchannel 6 (2437 MHz)\n"),
+			ok:       false,
+			starting: false,
+			why:      "phy0-ap1 (no channel)",
+		},
+	} {
+		ok, starting, why := wifiHealth(c.out)
+		if ok != c.ok || starting != c.starting || !strings.Contains(why, c.why) {
+			t.Errorf("%s: ok=%v starting=%v why=%q, want ok=%v starting=%v why with %q", c.name, ok, starting, why, c.ok, c.starting, c.why)
+		}
+	}
+}
