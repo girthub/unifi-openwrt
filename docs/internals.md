@@ -204,9 +204,11 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    daemon only logs the plan.
 3. **Apply with rollback.** Operations go to `uci batch` on stdin (never in
    a command line), then `uci commit` and a reload of the touched service
-   (`wifi reload`, network reload detached, system reload). Before that the
-   daemon backs up the touched packages and starts an on-AP timer that
-   restores them after 5 minutes unless confirmed.
+   (`wifi reload`, or network reload detached followed by `wifi reload` once
+   `netifd` settles so AP interfaces re-attach to rebuilt bridges such as
+   `br-lan` / `br-lan.1`, plus system reload). Before that the daemon backs
+   up the touched packages and starts an on-AP timer that restores them
+   after 5 minutes unless confirmed.
 4. **Health check.** 20 s later: Every enabled radio that has interfaces must
    be up (`ubus call network.wireless status`) and each of its AP interfaces
    must be on the air. netifd reports a radio as up once its setup has run,
