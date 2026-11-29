@@ -95,9 +95,6 @@ type Result struct {
 	// not (openwrt.LiveACL decides from it whether a plan can be applied
 	// without a Wi-Fi reload).
 	ACLs []ACL
-	// RemovedPorts: br-lan ports that remain removed by uow (disabled in UniFi)
-	// after Ops are applied, persisted by the daemon so only those are restored.
-	RemovedPorts []string
 }
 
 // ACL is the MAC filter a WLAN section should have.
@@ -126,7 +123,6 @@ type Features struct {
 	UplinkPort   string         // explicit uplink port (-uplink-port) for tagged VLAN bridges; empty = first br-lan port
 	SwitchUplink string         // trusted uplink port (-uplink-port or gateway FDB) for switch-port / bridge-vlan management
 	SwitchPorts  map[int]string // UniFi port_idx -> OpenWrt netdev name for downlink Ethernet ports (switch section)
-	RemovedPorts []string       // br-lan ports previously removed by uow when disabled in UniFi
 	K, V, R      bool
 	// Phys: the radio names we report to the controller and their band
 	// ("wifi0" -> "2g"). When set, system_cfg radios with other names are

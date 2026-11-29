@@ -77,12 +77,11 @@ func TestVLANUplinkPort(t *testing.T) {
 }
 
 type vlanPlan struct {
-	vals    map[string]string
-	lists   map[string][]string
-	dels    map[string]bool
-	notes   []string
-	removed []string
-	ops     []Op
+	vals  map[string]string
+	lists map[string][]string
+	dels  map[string]bool
+	notes []string
+	ops   []Op
 }
 
 func runPlanVLAN(cfg Cfg, cur UCI, f Features) vlanPlan {
@@ -90,7 +89,6 @@ func runPlanVLAN(cfg Cfg, cur UCI, f Features) vlanPlan {
 	var r Result
 	p.ops = planVLAN(cfg, cur, f, &r)
 	p.notes = r.Notes
-	p.removed = r.RemovedPorts
 	for _, o := range p.ops {
 		switch {
 		case o.Del:
@@ -158,7 +156,8 @@ func TestVLANSwitchBridgeVLANAccessPort(t *testing.T) {
 		t.Fatalf("expected 0 ops when idempotent, got %v", got.ops)
 	}
 
-	// Reverting Port 1 to native VLAN 1 moves lan:u* to uowbv1 and deletes uowbv40.
+	// Reverting Port 1 to native VLAN 1 while switch.vlan.status is still enabled
+	// means no downlink port needs bridge-vlan anymore: revert cleanly to plain br-lan.
 	cfgNative1 := Cfg{
 		"wireless.1.devname": "wifi0ap1", "wireless.1.ssid": "home",
 		"bridge.2.devname": "br0.20", "bridge.2.port.1.devname": "wifi0ap1", "bridge.2.port.2.devname": "eth0.20",
@@ -168,8 +167,11 @@ func TestVLANSwitchBridgeVLANAccessPort(t *testing.T) {
 		"switch.port.1.opmode": "switch",
 	}
 	p = runPlanVLAN(cfgNative1, curApplied, f)
-	if want := []string{"wan:u*", "lan:u*"}; !slices.Equal(p.lists["network.uowbv1.ports"], want) || !p.dels["network.uowbv40"] {
-		t.Fatalf("native VLAN 1 revert: lists=%v dels=%v", p.lists, p.dels)
+	if !p.dels["network.d.vlan_filtering"] || !p.dels["network.uowbv1"] || !p.dels["network.uowbv20"] || !p.dels["network.uowbv40"] {
+		t.Fatalf("native VLAN 1 revert should delete vlan_filtering and uowbv*: dels=%v", p.dels)
+	}
+	if p.vals["network.lan.device"] != "br-lan" || !slices.Equal(p.lists["network.uowvlan20.ports"], []string{"wan.20"}) {
+		t.Fatalf("native VLAN 1 revert state: vals=%v lists=%v", p.vals, p.lists)
 	}
 
 	// Disabling switch.vlan.status reverts br-lan and switches Wi-Fi back to brPorts[0].20 (wan.20).
@@ -244,14 +246,21 @@ func TestVLANSwitchHybridAndHotMigration(t *testing.T) {
 
 func TestVLANSwitchPortDisabledAndReenable(t *testing.T) {
 	f := Features{SwitchUplink: "wan", SwitchPorts: map[int]string{1: "lan"}}
-	// Real UniFi wire format when disabling a port without Port VLAN enabled: records lan in RemovedPorts.
+	// Real UniFi wire format when disabling a port without Port VLAN enabled: records lan in uow_removed_ports.
 	cfgOff := Cfg{
 		"switch.status": "disabled", "switch.vlan.status": "disabled",
 		"switch.port.1.status": "disabled", "switch.port.1.opmode": "switch",
 	}
 	p := runPlanVLAN(cfgOff, brLanUCI("wan lan"), f)
-	if !slices.Equal(p.lists["network.d.ports"], []string{"wan"}) || !slices.Equal(p.removed, []string{"lan"}) || !p.hasNote("disabled") {
-		t.Fatalf("disabled port: lists=%v removed=%v notes=%v", p.lists, p.removed, p.notes)
+	if !slices.Equal(p.lists["network.d.ports"], []string{"wan"}) || !slices.Equal(p.lists["network.d.uow_removed_ports"], []string{"lan"}) || !p.hasNote("disabled") {
+		t.Fatalf("disabled port: lists=%v notes=%v", p.lists, p.notes)
+	}
+
+	// Idempotent once uow_removed_ports is in UCI.
+	curDisabled := brLanUCI("wan")
+	curDisabled["network.d.uow_removed_ports"] = "'lan'"
+	if p := runPlanVLAN(cfgOff, curDisabled, f); len(p.ops) != 0 {
+		t.Fatalf("disabled port idempotent: got %v", p.ops)
 	}
 
 	// status=disabled takes precedence over switch.vlan entries when Port VLAN is enabled.
@@ -260,15 +269,14 @@ func TestVLANSwitchPortDisabledAndReenable(t *testing.T) {
 		"switch.vlan.4.id": "40", "switch.vlan.4.status": "enabled", "switch.vlan.4.port.1.mode": "untagged",
 		"switch.port.1.status": "disabled", "switch.port.1.opmode": "switch",
 	}
-	if p := runPlanVLAN(cfgWithVLAN, brLanUCI("wan lan"), f); p.vals["network.uowbv40"] != "" {
-		t.Fatalf("disabled port must not create uowbv40, got %v", p.ops)
+	if p := runPlanVLAN(cfgWithVLAN, brLanUCI("wan lan"), f); p.vals["network.uowbv40"] != "" || p.vals["network.d.vlan_filtering"] != "" {
+		t.Fatalf("disabled port must not create uowbv40 or enable bridge-vlan, got %v", p.ops)
 	}
 
-	// Re-enabling restores a port recorded in RemovedPorts even when the controller stops sending switch.port.1.*.
-	fWithRemoved := Features{SwitchUplink: "wan", SwitchPorts: map[int]string{1: "lan"}, RemovedPorts: []string{"lan"}}
-	p = runPlanVLAN(Cfg{"switch.status": "disabled"}, brLanUCI("wan"), fWithRemoved)
-	if !slices.Equal(p.lists["network.d.ports"], []string{"wan", "lan"}) || len(p.removed) != 0 {
-		t.Fatalf("restored port without switch.port.*: lists=%v removed=%v", p.lists, p.removed)
+	// Re-enabling restores a port recorded in uow_removed_ports even when the controller stops sending switch.port.1.*.
+	p = runPlanVLAN(Cfg{"switch.status": "disabled"}, curDisabled, f)
+	if !slices.Equal(p.lists["network.d.ports"], []string{"wan", "lan"}) || !p.dels["network.d.uow_removed_ports"] {
+		t.Fatalf("restored port without switch.port.*: lists=%v dels=%v", p.lists, p.dels)
 	}
 
 	// Plain model (e.g. U7PG2) with switch.port.N.opmode=switch must NOT add unreferenced ports to br-lan.
@@ -283,16 +291,22 @@ func TestVLANIDValidation(t *testing.T) {
 	cfg := Cfg{
 		"wireless.1.devname": "wifi0ap0", "wireless.2.devname": "wifi0ap1",
 		"wireless.3.devname": "wifi0ap2", "wireless.4.devname": "wifi0ap3",
-		"wireless.5.devname": "wifi0ap4",
-		"bridge.1.devname":   "br0.0", "bridge.1.port.1.devname": "wifi0ap0",
+		"wireless.5.devname": "wifi0ap4", "wireless.6.devname": "wifi0ap5",
+		"bridge.1.devname": "br0.0", "bridge.1.port.1.devname": "wifi0ap0",
 		"bridge.2.devname": "br0.4095", "bridge.2.port.1.devname": "wifi0ap1",
 		"bridge.3.devname": "br0.077", "bridge.3.port.1.devname": "wifi0ap2",
 		"bridge.4.devname": "br0.+40", "bridge.4.port.1.devname": "wifi0ap3",
 		"bridge.5.devname": "br0.4094", "bridge.5.port.1.devname": "wifi0ap4",
+		"bridge.6.devname": "br0.1", "bridge.6.port.1.devname": "wifi0ap5",
 	}
 	netOf, ids := vlanNetworks(cfg)
 	if !slices.Equal(ids, []string{"4094"}) || netOf["wifi0ap4"] != "uow4094" || len(netOf) != 1 {
-		t.Fatalf("vlanNetworks = (%v, %v), want only VLAN 4094", netOf, ids)
+		t.Fatalf("vlanNetworks = (%v, %v), want only VLAN 4094 (skipping invalid IDs and VLAN 1)", netOf, ids)
+	}
+	// WLAN on VLAN 1 must never create uowvlan1 or uow1 (br-lan.1 belongs to network.lan).
+	p1 := runPlanVLAN(Cfg{"wireless.1.devname": "wifi0ap0", "bridge.1.devname": "br0.1", "bridge.1.port.1.devname": "wifi0ap0"}, brLanUCI("wan lan"), Features{})
+	if len(p1.ops) != 0 {
+		t.Fatalf("WLAN on VLAN 1 must emit 0 ops, got %v", p1.ops)
 	}
 
 	swCfg := Cfg{
@@ -339,6 +353,7 @@ func TestVLANSwitchGuards(t *testing.T) {
 
 	t.Run("used elsewhere not restored or added to uowbv", func(t *testing.T) {
 		cur := brLanUCI("wan")
+		cur["network.d.uow_removed_ports"] = "'lan1' 'lan2' 'lan3' 'lan4' 'lan5'"
 		cur["network.dmz"], cur["network.dmz.device"] = "interface", "lan1"
 		cur["network.br_iot"], cur["network.br_iot.ports"] = "device", "'lan2.99'"
 		cur["network.v50"], cur["network.v50.type"], cur["network.v50.ifname"] = "device", "8021q", "lan3"
@@ -347,7 +362,6 @@ func TestVLANSwitchGuards(t *testing.T) {
 		f := Features{
 			SwitchUplink: "wan",
 			SwitchPorts:  map[int]string{1: "lan1", 2: "lan2", 3: "lan3", 4: "lan4", 5: "lan5"},
-			RemovedPorts: []string{"lan1", "lan2", "lan3", "lan4", "lan5"},
 		}
 		cfg := Cfg{
 			"switch.status": "enabled", "switch.vlan.status": "enabled",
@@ -358,8 +372,8 @@ func TestVLANSwitchGuards(t *testing.T) {
 		if !slices.Equal(p.lists["network.d.ports"], []string{"wan", "lan5"}) {
 			t.Fatalf("br-lan ports = %v, want [wan lan5]", p.lists["network.d.ports"])
 		}
-		if p.vals["network.uowbv40"] != "" || len(p.removed) != 0 {
-			t.Fatalf("usedElsewhere port must not create uowbv40 or stay in RemovedPorts: ops=%v removed=%v", p.ops, p.removed)
+		if p.vals["network.uowbv40"] != "" || p.vals["network.d.vlan_filtering"] != "" || !p.dels["network.d.uow_removed_ports"] {
+			t.Fatalf("usedElsewhere port must not create uowbv40 or stay in uow_removed_ports: ops=%v", p.ops)
 		}
 	})
 
@@ -413,25 +427,90 @@ func TestVLANSwitchGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("user bridge-vlan skipped on enable and untouched on disable", func(t *testing.T) {
+	t.Run("user bridge-vlan skipped on enable, untouched on disable, and keeps Wi-Fi on br-lan.vid", func(t *testing.T) {
 		cur := UCI{
 			"network.d": "device", "network.d.name": "br-lan", "network.d.ports": "wan lan", "network.d.vlan_filtering": "1",
 			"network.lan": "interface", "network.lan.device": "br-lan.1",
 			"network.custom_bv": "bridge-vlan", "network.custom_bv.device": "br-lan", "network.custom_bv.vlan": "1",
+			"network.uowvlan20": "device", "network.uowvlan20.name": "br-uow20", "network.uowvlan20.type": "bridge", "network.uowvlan20.ports": "'br-lan.20'",
+			"network.uow20": "interface", "network.uow20.device": "br-uow20", "network.uow20.proto": "none",
 		}
 		cfgOn := Cfg{
+			"wireless.1.devname": "wifi0ap1", "wireless.1.ssid": "iot",
+			"bridge.2.devname": "br0.20", "bridge.2.port.1.devname": "wifi0ap1", "bridge.2.port.2.devname": "eth0.20",
 			"switch.status": "enabled", "switch.vlan.status": "enabled",
 			"switch.vlan.4.id": "40", "switch.vlan.4.status": "enabled", "switch.vlan.4.port.1.mode": "untagged",
 		}
 		f := Features{SwitchUplink: "wan", SwitchPorts: map[int]string{1: "lan"}}
 		p := runPlanVLAN(cfgOn, cur, f)
 		if len(p.ops) != 0 || !p.hasNote("non-uow bridge-vlan") {
-			t.Fatalf("user bridge-vlan must be skipped on enable: ops=%v notes=%v", p.ops, p.notes)
+			t.Fatalf("user bridge-vlan must be skipped on enable and keep br-lan.20: ops=%v notes=%v", p.ops, p.notes)
 		}
-		// Even if a uowbv1 already existed alongside a user bridge-vlan, disabling must not leave VLAN 1 empty.
+		// Even if a uowbv1 already existed alongside a user bridge-vlan, disabling must leave both uowbv1 and br-lan.20 untouched.
 		cur["network.uowbv1"] = "bridge-vlan"
-		if pOff := runPlanVLAN(Cfg{"switch.status": "disabled"}, cur, f); len(pOff.ops) != 0 {
-			t.Fatalf("user bridge-vlan must stay untouched on disable, got %v", pOff.ops)
+		cfgOff := Cfg{
+			"wireless.1.devname": "wifi0ap1", "wireless.1.ssid": "iot",
+			"bridge.2.devname": "br0.20", "bridge.2.port.1.devname": "wifi0ap1", "bridge.2.port.2.devname": "eth0.20",
+			"switch.status": "disabled",
+		}
+		if pOff := runPlanVLAN(cfgOff, cur, f); len(pOff.ops) != 0 {
+			t.Fatalf("user bridge-vlan and br-lan.20 must stay untouched on disable, got %v", pOff.ops)
+		}
+	})
+
+	t.Run("extra br-lan section skips bridge-vlan", func(t *testing.T) {
+		cfg := Cfg{
+			"switch.status": "enabled", "switch.vlan.status": "enabled",
+			"switch.vlan.1.id": "1", "switch.vlan.1.status": "enabled", "switch.vlan.1.port.1.mode": "exclude",
+			"switch.vlan.4.id": "40", "switch.vlan.4.status": "enabled", "switch.vlan.4.port.1.mode": "untagged",
+		}
+		f := Features{SwitchUplink: "wan", SwitchPorts: map[int]string{1: "lan"}}
+		// Extra interface using br-lan directly (e.g. lan6).
+		curLan6 := brLanUCI("wan lan")
+		curLan6["network.lan6"], curLan6["network.lan6.device"] = "interface", "br-lan"
+		p := runPlanVLAN(cfg, curLan6, f)
+		if len(p.ops) != 0 || !p.hasNote("uses br-lan directly") {
+			t.Fatalf("extra interface on br-lan must skip bridge-vlan: ops=%v notes=%v", p.ops, p.notes)
+		}
+		// Extra 802.1q device using br-lan directly.
+		curDev := brLanUCI("wan lan")
+		curDev["network.v5"], curDev["network.v5.type"], curDev["network.v5.ifname"] = "device", "8021q", "br-lan"
+		p = runPlanVLAN(cfg, curDev, f)
+		if len(p.ops) != 0 || !p.hasNote("uses br-lan directly") {
+			t.Fatalf("extra device on br-lan must skip bridge-vlan: ops=%v notes=%v", p.ops, p.notes)
+		}
+		// Legacy network.lan with ifname='br-lan' must also skip bridge-vlan.
+		curLegacy := UCI{
+			"network.d": "device", "network.d.name": "br-lan", "network.d.ports": "wan lan",
+			"network.lan": "interface", "network.lan.ifname": "br-lan",
+		}
+		p = runPlanVLAN(cfg, curLegacy, f)
+		if len(p.ops) != 0 || !p.hasNote("uses br-lan directly") {
+			t.Fatalf("legacy lan ifname=br-lan must skip bridge-vlan: ops=%v notes=%v", p.ops, p.notes)
+		}
+		// Alias device='@lan' follows network.lan automatically and does NOT block bridge-vlan.
+		curAlias := brLanUCI("wan lan")
+		curAlias["network.lan6"], curAlias["network.lan6.device"] = "interface", "@lan"
+		p = runPlanVLAN(cfg, curAlias, f)
+		if p.vals["network.d.vlan_filtering"] != "1" {
+			t.Fatalf("alias @lan should not block bridge-vlan: ops=%v notes=%v", p.ops, p.notes)
+		}
+	})
+
+	t.Run("port VLAN enabled with all ports on default VLAN 1 does not convert br-lan", func(t *testing.T) {
+		cfg := Cfg{
+			"wireless.1.devname": "wifi0ap1", "wireless.1.ssid": "iot",
+			"bridge.2.devname": "br0.20", "bridge.2.port.1.devname": "wifi0ap1", "bridge.2.port.2.devname": "eth0.20",
+			"switch.status": "enabled", "switch.vlan.status": "enabled",
+			"switch.vlan.1.id": "1", "switch.vlan.1.status": "enabled", "switch.vlan.1.port.1.mode": "untagged",
+			"switch.port.1.opmode": "switch",
+		}
+		cur := brLanUCI("wan lan")
+		cur["network.uowvlan20"], cur["network.uowvlan20.name"], cur["network.uowvlan20.type"], cur["network.uowvlan20.ports"] = "device", "br-uow20", "bridge", "'wan.20'"
+		cur["network.uow20"], cur["network.uow20.device"], cur["network.uow20.proto"] = "interface", "br-uow20", "none"
+		p := runPlanVLAN(cfg, cur, Features{SwitchUplink: "wan", SwitchPorts: map[int]string{1: "lan"}})
+		if len(p.ops) != 0 {
+			t.Fatalf("no-op port VLAN must not convert br-lan, got %v", p.ops)
 		}
 	})
 
@@ -442,13 +521,24 @@ func TestVLANSwitchGuards(t *testing.T) {
 			"network.lan": "interface", "network.lan.device": "br-lan",
 		}
 		f := Features{SwitchUplink: "wan", SwitchPorts: map[int]string{1: "lan"}}
+		// Tagged VLAN 1 alone emits a note and does not convert br-lan because VLAN 1 stays untagged.
 		cfgTag1 := Cfg{
 			"switch.status": "enabled", "switch.vlan.status": "enabled",
 			"switch.vlan.1.id": "1", "switch.vlan.1.status": "enabled", "switch.vlan.1.port.1.mode": "tagged",
 		}
 		p := runPlanVLAN(cfgTag1, cur, f)
+		if len(p.ops) != 0 || !p.hasNote("tagged vlan 1") {
+			t.Fatalf("tagged VLAN 1 alone: ops=%v notes=%v", p.ops, p.notes)
+		}
+		// Tagged VLAN 1 alongside VLAN 40 converts br-lan and keeps lan untagged on VLAN 1.
+		cfgTag1With40 := Cfg{
+			"switch.status": "enabled", "switch.vlan.status": "enabled",
+			"switch.vlan.1.id": "1", "switch.vlan.1.status": "enabled", "switch.vlan.1.port.1.mode": "tagged",
+			"switch.vlan.4.id": "40", "switch.vlan.4.status": "enabled", "switch.vlan.4.port.1.mode": "tagged",
+		}
+		p = runPlanVLAN(cfgTag1With40, cur, f)
 		if p.vals["network.zzz.vlan_filtering"] != "1" || !slices.Equal(p.lists["network.uowbv1.ports"], []string{"wan:u*", "lan:u*"}) || !p.hasNote("tagged vlan 1") {
-			t.Fatalf("tagged VLAN 1: vals=%v lists=%v notes=%v", p.vals, p.lists, p.notes)
+			t.Fatalf("tagged VLAN 1 with VLAN 40: vals=%v lists=%v notes=%v", p.vals, p.lists, p.notes)
 		}
 
 		cfgNoV1 := Cfg{"switch.status": "enabled", "switch.vlan.status": "enabled", "switch.vlan.1.id": "1", "switch.vlan.1.status": "disabled"}

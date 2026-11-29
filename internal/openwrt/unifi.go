@@ -70,11 +70,11 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	m["system-stats"] = map[string]any{"cpu": fmt.Sprintf("%.1f", cpu), "mem": fmt.Sprintf("%.1f", mem), "uptime": fmt.Sprintf("%d", s.Uptime)}
 
 	// The uplink port becomes eth0 (a U7PG2 reports a single eth interface).
-	phys := s.physPorts()
+	numbered := s.numberedPorts()
 	if p := s.uplinkPort(); p != nil {
 		m["if_table"] = []map[string]any{{
 			"name": "eth0", "mac": s.MAC, "ip": s.IP, "netmask": s.Netmask, "up": p.Up,
-			"speed": p.Speed, "full_duplex": p.FullDuplex, "num_port": max(1, len(phys)),
+			"speed": p.Speed, "full_duplex": p.FullDuplex, "num_port": max(1, len(numbered)),
 			"rx_bytes": p.RxBytes, "tx_bytes": p.TxBytes, "rx_packets": p.RxPkts, "tx_packets": p.TxPkts,
 			// The controller merges this row into the stored uplink
 			// (XCfthFC.getUpdatedUplink), so after a mesh spell the old
@@ -88,18 +88,20 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	// controller keeps port_idx/media/poe/speed_caps and shows the row as
 	// port_stats (gliBtHTTrWRd, docs/internals.md). An in-wall model numbers
 	// its front ports from 1 and the rear uplink jack last (RearUplink).
-	if len(phys) > 0 {
-		rear := s.RearUplink > 0 && s.uplinkPort() != nil
+	if len(numbered) > 0 {
+		up := s.uplinkPort()
+		rear := s.RearUplink > 0 && up != nil
 		var rows []map[string]any
-		for i, p := range phys {
-			idx := s.portIdx(i, rear)
+		for _, np := range numbered {
+			p := np.port
+			idx := np.idx
 			name := "Main"
-			if i == 1 {
+			if idx == 2 {
 				name = "Secondary"
-			} else if i > 1 {
-				name = fmt.Sprintf("Port %d", i+1)
+			} else if idx > 2 {
+				name = fmt.Sprintf("Port %d", idx)
 			}
-			if rear && i == 0 {
+			if rear && idx == s.RearUplink {
 				name = "PoE In + Data"
 			} else if rear {
 				name = fmt.Sprintf("Port %d", idx)
@@ -108,7 +110,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 			if !p.Up || speed < 0 {
 				speed = 0
 			}
-			uplink := i == 0 && p.Up
+			uplink := up != nil && p.Name == up.Name && p.Up
 			row := map[string]any{
 				"port_idx": idx, "name": name, "media": "GE", "ifname": p.Name,
 				"poe_caps": 0, "port_poe": false, "speed_caps": 1048623, // 10/100/1000, autoneg
@@ -130,11 +132,9 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 			}
 			rows = append(rows, row)
 		}
-		if rear {
-			sort.SliceStable(rows, func(a, b int) bool { return rows[a]["port_idx"].(int) < rows[b]["port_idx"].(int) })
-		}
+		sort.SliceStable(rows, func(a, b int) bool { return rows[a]["port_idx"].(int) < rows[b]["port_idx"].(int) })
 		m["port_table"] = rows
-		m["has_eth1"] = len(phys) > 1
+		m["has_eth1"] = len(numbered) > 1
 		// lldp_table: the neighbours lldpd hears, on the ports as numbered
 		// above. A neighbour on anything else (a bridge, a VLAN) is left out.
 		var lldp []map[string]any
@@ -494,24 +494,6 @@ func (s *Snapshot) portMACs(port, vlan int) []map[string]any {
 	return rows
 }
 
-// physPorts: the physical Ethernet ports, the uplink port first. Virtual
-// devices (no MAC: teql0 and the like) are left out.
-func (s *Snapshot) physPorts() []Port {
-	up := s.uplinkPort()
-	var out []Port
-	if up != nil {
-		out = append(out, *up)
-	}
-	for i := range s.Ports {
-		p := &s.Ports[i]
-		if p == up || p.MAC == "" || strings.HasPrefix(p.Name, "teql") {
-			continue
-		}
-		out = append(out, *p)
-	}
-	return out
-}
-
 func pct(a, b int64) int {
 	if b <= 0 || a < 0 {
 		return 0
@@ -673,24 +655,94 @@ func (s *Snapshot) UplinkPortName() string {
 	return ""
 }
 
-// DownlinkPorts maps UniFi port_idx -> OpenWrt netdev name for non-uplink
-// physical Ethernet ports, using the same numbering as port_table. Returns nil
-// when the uplink port is not known explicitly or from the gateway's FDB.
-func (s *Snapshot) DownlinkPorts() map[int]string {
-	if s.knownUplinkPort() == nil {
-		return nil
-	}
-	phys := s.physPorts()
-	if len(phys) == 0 {
-		return nil
-	}
-	rear := s.RearUplink > 0
-	out := map[int]string{}
-	for i, p := range phys {
-		if i == 0 {
-			continue // uplink port (physPorts places the known uplink first)
+type numberedPort struct {
+	idx  int
+	port Port
+}
+
+// numberedPorts assigns stable UniFi port_idx values to physical Ethernet ports.
+// When -uplink-port or a dedicated "wan"/"wan0" port is present, that fixed jack
+// occupies the uplink slot (RearUplink or 1) and the remaining ports keep their
+// physical order. On switch-style APs without a dedicated WAN jack (e.g.
+// lan1..lan4), ports keep their fixed 1..N positions regardless of which jack
+// currently carries the uplink cable so controller port settings never shift to
+// another jack.
+func (s *Snapshot) numberedPorts() []numberedPort {
+	var all []Port
+	for _, p := range s.Ports {
+		if p.MAC == "" || strings.HasPrefix(p.Name, "teql") {
+			continue
 		}
-		out[s.portIdx(i, rear)] = p.Name
+		all = append(all, p)
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	// Find a fixed uplink slot anchor: explicit -uplink-port, else a dedicated
+	// "wan"/"wan0" jack (only when RearUplink > 0 or uplink is known, preserving
+	// display-only fallback when wan is down with no gateway).
+	anchor := -1
+	if s.UplinkName != "" {
+		for i, p := range all {
+			if p.Name == s.UplinkName {
+				anchor = i
+				break
+			}
+		}
+	} else if s.RearUplink > 0 || s.knownUplinkPort() != nil {
+		for i, p := range all {
+			if p.Name == "wan" || p.Name == "wan0" {
+				anchor = i
+				break
+			}
+		}
+	}
+
+	rear := s.RearUplink > 0
+	if anchor >= 0 {
+		ordered := make([]Port, 0, len(all))
+		ordered = append(ordered, all[anchor])
+		for i, p := range all {
+			if i != anchor {
+				ordered = append(ordered, p)
+			}
+		}
+		out := make([]numberedPort, len(ordered))
+		for i, p := range ordered {
+			out[i] = numberedPort{idx: s.portIdx(i, rear), port: p}
+		}
+		return out
+	}
+
+	// No dedicated WAN jack and no -uplink-port: number in fixed physical order
+	// (skipping RearUplink only if a RearUplink model has >= RearUplink ports
+	// and a fixed uplink; here 1..N stays completely invariant to cable moves).
+	out := make([]numberedPort, len(all))
+	for i, p := range all {
+		out[i] = numberedPort{idx: i + 1, port: p}
+	}
+	return out
+}
+
+// DownlinkPorts maps UniFi port_idx -> OpenWrt netdev name for non-uplink
+// physical Ethernet ports, using the same stable numbering as port_table.
+// Returns nil when the uplink port is not known explicitly or from the
+// gateway's FDB.
+func (s *Snapshot) DownlinkPorts() map[int]string {
+	up := s.knownUplinkPort()
+	if up == nil {
+		return nil
+	}
+	numbered := s.numberedPorts()
+	if len(numbered) == 0 {
+		return nil
+	}
+	out := map[int]string{}
+	for _, np := range numbered {
+		if np.port.Name == up.Name {
+			continue
+		}
+		out[np.idx] = np.port.Name
 	}
 	if len(out) == 0 {
 		return nil

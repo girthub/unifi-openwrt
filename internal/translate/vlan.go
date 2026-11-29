@@ -33,17 +33,19 @@ import (
 //     guess). Wi-Fi-only VLAN bridges keep using -uplink-port or the first
 //     br-lan port.
 //   - Disabled ports (switch.port.<p>.status=disabled or opmode=disabled, even
-//     when switch.status=disabled) are removed from br-lan and recorded in
-//     Result.RemovedPorts; only ports previously removed by uow (or left in
+//     when switch.status=disabled) are removed from br-lan and recorded in the
+//     br-lan device's uow_removed_ports list option so they commit and roll
+//     back with /etc/config/network. Only ports recorded there (or left in
 //     legacy uowvlan* bridges) are restored to br-lan.
-//   - When switch.status=enabled and switch.vlan.status=enabled, splitting two
-//     ports of the same DSA switch chip across br-lan and br-uow<vid> breaks
-//     hardware ARL/FDB unicast forwarding on DSA switches (e.g. qca8k). Instead
-//     br-lan uses OpenWrt's bridge-vlan (vlan_filtering=1), network.lan moves to
-//     br-lan.1, wired port VLANs are configured via network.uowbv<vid>
-//     (bridge-vlan) sections directly on br-lan, and Wi-Fi VLAN bridges
-//     (br-uow<vid>) attach to br-lan.<vid>. If br-lan already has non-uow
-//     bridge-vlan sections, bridge-vlan management is skipped with a note. The
+//   - When switch.status=enabled and switch.vlan.status=enabled and at least
+//     one active downlink port has a VLAN other than 1 or is excluded from
+//     VLAN 1, br-lan uses OpenWrt's bridge-vlan (vlan_filtering=1),
+//     network.lan moves to br-lan.1, wired port VLANs are configured via
+//     network.uowbv<vid> (bridge-vlan) sections directly on br-lan, and Wi-Fi
+//     VLAN bridges (br-uow<vid>) attach to br-lan.<vid>. If br-lan already has
+//     non-uow bridge-vlan sections or another UCI section uses br-lan directly,
+//     bridge-vlan management is skipped with a note (while preserving
+//     br-lan.<vid> Wi-Fi VLAN ports if vlan_filtering=1 is already active). The
 //     known uplink port is never removed from br-lan or VLAN 1.
 
 var vlanBridge = regexp.MustCompile(`\.(\d{1,4})$`)
@@ -65,7 +67,7 @@ func vlanNetworks(cfg Cfg) (map[string]string, []string) {
 	seen := map[string]bool{}
 	for _, b := range indices(cfg, "bridge") {
 		m := vlanBridge.FindStringSubmatch(cfg["bridge."+b+".devname"])
-		if m == nil || !validVLANID(m[1]) {
+		if m == nil || !validVLANID(m[1]) || m[1] == "1" {
 			continue
 		}
 		id := m[1]
@@ -234,6 +236,7 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 	}
 	var existingUowBV []string
 	hasOtherBV := false
+	hasOtherBrLan := false
 	inUowVLAN := map[string]bool{}
 	for k, v := range cur {
 		s, ok := strings.CutPrefix(k, "network.")
@@ -260,13 +263,22 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 			}
 			continue
 		}
-		if sec == "lan" || "network."+sec == brKey || isUowVLAN(sec, "uowvlan") || isUowVLAN(sec, "uow") || isUowVLAN(sec, "uowbv") {
+		if sec == "lan" {
+			if opt == "ifname" && slices.Contains(strings.Fields(strings.ReplaceAll(v, "'", "")), "br-lan") {
+				hasOtherBrLan = true
+			}
+			continue
+		}
+		if "network."+sec == brKey || isUowVLAN(sec, "uowvlan") || isUowVLAN(sec, "uow") || isUowVLAN(sec, "uowbv") {
 			continue
 		}
 		typ := cur["network."+sec]
 		if (typ == "interface" && (opt == "device" || opt == "ifname")) ||
 			(typ == "device" && (opt == "ports" || opt == "ifname")) {
 			for _, mp := range strings.Fields(strings.ReplaceAll(v, "'", "")) {
+				if mp == "br-lan" {
+					hasOtherBrLan = true
+				}
 				markUsed(mp)
 			}
 		}
@@ -279,11 +291,16 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 	want := map[string]bool{}
 
 	// Compute desired br-lan ports: remove disabled downlink ports (recording
-	// them in r.RemovedPorts) and restore only ports uow previously removed or
-	// left in legacy uowvlan* bridges.
+	// them in <br-lan>.uow_removed_ports so they commit and roll back with UCI)
+	// and restore only ports uow previously removed or left in legacy uowvlan*
+	// bridges.
+	var curRemoved []string
+	if brKey != "" {
+		curRemoved = strings.Fields(strings.ReplaceAll(cur[brKey+".uow_removed_ports"], "'", ""))
+	}
 	prevRemoved := map[string]bool{}
 	nextRemoved := map[string]bool{}
-	for _, p := range f.RemovedPorts {
+	for _, p := range curRemoved {
 		if p != "" {
 			prevRemoved[p] = true
 			nextRemoved[p] = true
@@ -328,18 +345,53 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 				nextRemoved = prevRemoved
 			}
 		}
-	}
-	if len(nextRemoved) > 0 {
-		r.RemovedPorts = slices.Sorted(maps.Keys(nextRemoved))
+		wantRemoved := slices.Sorted(maps.Keys(nextRemoved))
+		if !slices.Equal(curRemoved, wantRemoved) {
+			if len(wantRemoved) > 0 {
+				ops = append(ops, Op{Key: brKey + ".uow_removed_ports", List: wantRemoved, Old: cur[brKey+".uow_removed_ports"]})
+			} else if _, had := cur[brKey+".uow_removed_ports"]; had {
+				ops = append(ops, Op{Del: true, Key: brKey + ".uow_removed_ports", Old: cur[brKey+".uow_removed_ports"]})
+			}
+		}
 	}
 
-	useBridgeVLAN := !hasOtherBV && sp.vlanOn && brKey != "" && uplinkInBr && len(f.SwitchPorts) > 0
+	// Only convert br-lan to bridge-vlan when an active downlink port in br-lan
+	// actually carries a VLAN other than 1 or is excluded from VLAN 1.
+	portNeedsBV := false
+	for _, id := range sp.extraVLANs {
+		for _, m := range sp.bvMembers[id] {
+			ifname, _, _ := strings.Cut(m, ":")
+			if slices.Contains(wantBr, ifname) {
+				portNeedsBV = true
+				break
+			}
+		}
+		if portNeedsBV {
+			break
+		}
+	}
+	if !portNeedsBV {
+		for p := range sp.excludeVLAN1 {
+			if !sp.disabledPorts[p] && slices.Contains(wantBr, p) {
+				portNeedsBV = true
+				break
+			}
+		}
+	}
+
+	useBridgeVLAN := !hasOtherBV && !hasOtherBrLan && sp.vlanOn && portNeedsBV && brKey != "" && uplinkInBr && len(f.SwitchPorts) > 0
 	keepBridgeVLAN := false
 
 	switch {
-	case hasOtherBV:
-		if sp.vlanOn {
+	case hasOtherBV || hasOtherBrLan:
+		if hasOtherBV && sp.vlanOn && portNeedsBV {
 			r.Notes = append(r.Notes, "switch: br-lan already has non-uow bridge-vlan sections: skipped")
+		}
+		if hasOtherBrLan && sp.vlanOn && portNeedsBV {
+			r.Notes = append(r.Notes, "switch: another network section uses br-lan directly: bridge-vlan skipped")
+		}
+		if brKey != "" && cur[brKey+".vlan_filtering"] == "1" {
+			keepBridgeVLAN = true
 		}
 		for _, k := range existingUowBV {
 			want[k] = true
@@ -395,7 +447,7 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 			bvPorts := append([]string{swPort + ":t"}, downlinks...)
 			ops = append(ops, planBridgeVLAN(id, bvPorts, cur, want)...)
 		}
-	case sp.vlanOn && hasUowBV:
+	case sp.vlanOn && hasUowBV && (swPort == "" || len(f.SwitchPorts) == 0 || !uplinkInBr):
 		// Port VLAN is still enabled, but switchPorts or uplink is missing: keep existing bridge-vlan intact.
 		keepBridgeVLAN = true
 		for _, k := range existingUowBV {
@@ -409,24 +461,28 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 				ops = append(ops, planBridgeVLAN(id, []string{swPort + ":t"}, cur, want)...)
 			}
 		}
-	case !sp.vlanOn && hasUowBV && brKey != "":
-		// Reverting from bridge-vlan back to plain br-lan.
+	case hasUowBV && brKey != "":
+		// Reverting from bridge-vlan back to plain br-lan (Port VLAN off, or no
+		// downlink port uses a non-1 VLAN or excludes VLAN 1).
 		if old, ok := cur[brKey+".vlan_filtering"]; ok {
 			ops = append(ops, Op{Del: true, Key: brKey + ".vlan_filtering", Old: old})
 		}
 		if cur["network.lan"] == "interface" && cur["network.lan.device"] == "br-lan.1" {
 			ops = append(ops, Op{Key: "network.lan.device", Value: "br-lan", Old: "br-lan.1"})
 		}
-	case sp.vlanOn && brKey != "" && swPort != "" && len(f.SwitchPorts) > 0 && !uplinkInBr:
+	case sp.vlanOn && portNeedsBV && brKey != "" && swPort != "" && len(f.SwitchPorts) > 0 && !uplinkInBr:
 		r.Notes = append(r.Notes, fmt.Sprintf("switch: uplink port %s is not in br-lan: bridge-vlan skipped", swPort))
 	}
 
-	// Wi-Fi VLAN bridges (only needed for VLANs carrying Wi-Fi SSIDs).
+	// Wi-Fi VLAN bridges (only needed for non-default VLANs carrying Wi-Fi SSIDs).
 	// Under bridge-vlan they attach to br-lan.<vid>; otherwise to <wifiPort>.<vid>.
 	for _, id := range wifiIDs {
+		if id == "1" {
+			continue
+		}
 		var parent string
 		if keepBridgeVLAN {
-			if !want["network.uowbv"+id] {
+			if !hasOtherBV && !hasOtherBrLan && !want["network.uowbv"+id] {
 				r.Notes = append(r.Notes, fmt.Sprintf("vlan %s: bridge-vlan active but uplink port is not known: not set up", id))
 				continue
 			}

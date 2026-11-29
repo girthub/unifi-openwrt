@@ -757,9 +757,6 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 			log.Printf("SCHEDULES: %d WLAN interface(s) on the AP's own schedule", len(r.Schedules))
 		}
 	}
-	if apply && len(r.Ops) == 0 && !slices.Equal(loadRemovedPorts(cfgPath), r.RemovedPorts) {
-		saveRemovedPorts(cfgPath, r.RemovedPorts)
-	}
 	if apply && len(r.Ops) == 0 && !aclsSynced {
 		syncACLs(ap, r, blocked)
 	}
@@ -845,7 +842,6 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		return
 	}
 	log.Printf("apply %s: confirmed (%s)", id, why)
-	saveRemovedPorts(cfgPath, r.RemovedPorts)
 	// A live apply changed only the sections it touched: sync the rest too
 	// while an earlier sync is still owed.
 	if how != "live" || !aclsSynced {
@@ -886,25 +882,7 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 	f.UplinkPort = uplinkPort
 	f.SwitchUplink = detectedUplink
 	f.SwitchPorts = switchPorts
-	f.RemovedPorts = loadRemovedPorts(cfgPath)
 	return translate.Plan(translate.ParseCfg(string(cfg)), translate.ParseUCI(string(out)), f), nil
-}
-
-func loadRemovedPorts(cfgPath string) []string {
-	b, err := os.ReadFile(filepath.Join(filepath.Dir(cfgPath), "removed-ports.txt"))
-	if err != nil {
-		return nil
-	}
-	return strings.Fields(string(b))
-}
-
-func saveRemovedPorts(cfgPath string, ports []string) {
-	path := filepath.Join(filepath.Dir(cfgPath), "removed-ports.txt")
-	if len(ports) == 0 {
-		os.Remove(path)
-		return
-	}
-	os.WriteFile(path, []byte(strings.Join(ports, "\n")+"\n"), 0o600)
 }
 
 // runAction carries out a controller action on the real AP.

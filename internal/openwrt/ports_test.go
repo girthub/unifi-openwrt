@@ -256,3 +256,55 @@ func TestPortTableMACVLAN(t *testing.T) {
 		t.Errorf("disabled port 1 mac_table = %v, want %v", rowsOff[0]["mac_table"], wantOff)
 	}
 }
+
+func TestPortNumberingStableAcrossCableMove(t *testing.T) {
+	// Switch-style AP with lan1..lan4 (no dedicated wan jack): moving the uplink
+	// cable from lan1 to lan4 must keep every port's port_idx invariant so
+	// controller VLAN settings never shift to another jack.
+	base := func(gwPort int) *Snapshot {
+		return &Snapshot{
+			MAC: "02:00:00:00:00:01", Gateway: "192.0.2.1",
+			ARP: map[string]string{"02:00:00:00:00:fe": "192.0.2.1"},
+			Ports: []Port{
+				{Name: "lan1", MAC: "02:00:00:00:00:01", Up: true, Speed: 1000, BridgePort: 1},
+				{Name: "lan2", MAC: "02:00:00:00:00:02", Up: true, Speed: 1000, BridgePort: 2},
+				{Name: "lan3", MAC: "02:00:00:00:00:03", Up: true, Speed: 1000, BridgePort: 3},
+				{Name: "lan4", MAC: "02:00:00:00:00:04", Up: true, Speed: 1000, BridgePort: 4},
+			},
+			FDB: []FDBEntry{{MAC: "02:00:00:00:00:fe", Port: gwPort, Age: 1}},
+		}
+	}
+	onLan1 := base(1)
+	if got, want := onLan1.DownlinkPorts(), map[int]string{2: "lan2", 3: "lan3", 4: "lan4"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("gateway on lan1 DownlinkPorts = %v, want %v", got, want)
+	}
+	onLan4 := base(4)
+	if got, want := onLan4.DownlinkPorts(), map[int]string{1: "lan1", 2: "lan2", 3: "lan3"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("gateway on lan4 DownlinkPorts = %v, want %v", got, want)
+	}
+	rows, _ := onLan4.Fields(nil, CfgInfo{}, nil)["port_table"].([]map[string]any)
+	var got []any
+	for _, r := range rows {
+		got = append(got, r["port_idx"], r["ifname"], r["is_uplink"])
+	}
+	want := []any{1, "lan1", false, 2, "lan2", false, 3, "lan3", false, 4, "lan4", true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("gateway on lan4 port_table = %v, want %v", got, want)
+	}
+
+	// Dedicated wan jack with RearUplink=5: moving uplink cable from wan to lan1
+	// still keeps lan2 on port 2 and wan on port 5.
+	iw := &Snapshot{
+		RearUplink: 5, MAC: "02:00:00:00:00:01", Gateway: "192.0.2.1",
+		ARP: map[string]string{"02:00:00:00:00:fe": "192.0.2.1"},
+		Ports: []Port{
+			{Name: "lan1", MAC: "02:00:00:00:00:01", Up: true, Speed: 1000, BridgePort: 1},
+			{Name: "lan2", MAC: "02:00:00:00:00:02", Up: true, Speed: 1000, BridgePort: 2},
+			{Name: "wan", MAC: "02:00:00:00:00:04", Up: true, Speed: 1000, BridgePort: 4},
+		},
+		FDB: []FDBEntry{{MAC: "02:00:00:00:00:fe", Port: 1, Age: 1}},
+	}
+	if got, want := iw.DownlinkPorts(), map[int]string{2: "lan2", 5: "wan"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("in-wall gateway on lan1 DownlinkPorts = %v, want %v", got, want)
+	}
+}

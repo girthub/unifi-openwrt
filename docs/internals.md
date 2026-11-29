@@ -817,25 +817,30 @@ port list.
   the `lan*` fallback guess).
 - Disabled downlink ports (`switch.port.<p>.status=disabled` or
   `switch.port.<p>.opmode=disabled`) are removed from `br-lan` even when
-  `switch.status` is not enabled, and recorded in `removed-ports.txt`. Only
-  ports removed by `uow` (or left in legacy `uowvlan*` bridges) are restored
-  to `br-lan` when no longer disabled, unless referenced elsewhere in UCI.
-- When `switch.status=enabled` and `switch.vlan.status=enabled` (in-wall
-  models with Port VLAN enabled), `br-lan` switches to OpenWrt `bridge-vlan`
-  (`vlan_filtering=1`) and `network.lan` uses `br-lan.1` so DSA switches
-  (such as `qca8k`) keep all ports in one hardware bridge rather than
-  splitting ports across separate non-VLAN-filtering bridges. Per-VLAN
-  `network.uowbv<vid>` (`bridge-vlan`) sections configure `<uplink>:u*` on
-  VLAN 1, `<uplink>:t` on tagged VLANs, and `<ifname>:u*` / `<ifname>:t` on
-  downlink ports; Wi-Fi VLAN bridges (`br-uow<vid>`) attach to `br-lan.<vid>`
-  while wired-only VLANs are hardware-switched inside `br-lan`. If `br-lan`
-  already has non-`uow` `bridge-vlan` sections, `bridge-vlan` management is
-  skipped with a note. The known uplink port is never removed from `br-lan`
-  or VLAN 1.
+  `switch.status` is not enabled, and recorded in `br-lan`'s
+  `uow_removed_ports` UCI list option so they commit and roll back with
+  `/etc/config/network`. Only ports recorded there (or left in legacy
+  `uowvlan*` bridges) are restored to `br-lan` when no longer disabled,
+  unless referenced elsewhere in UCI.
+- When `switch.status=enabled`, `switch.vlan.status=enabled`, and at least
+  one active downlink port carries a non-1 VLAN or is excluded from VLAN 1,
+  `br-lan` switches to OpenWrt `bridge-vlan` (`vlan_filtering=1`) and
+  `network.lan` uses `br-lan.1` so DSA switches (such as `qca8k`) keep all
+  ports in one hardware bridge rather than splitting ports across separate
+  non-VLAN-filtering bridges. Per-VLAN `network.uowbv<vid>` (`bridge-vlan`)
+  sections configure `<uplink>:u*` on VLAN 1, `<uplink>:t` on tagged VLANs,
+  and `<ifname>:u*` / `<ifname>:t` on downlink ports; Wi-Fi VLAN bridges
+  (`br-uow<vid>`) attach to `br-lan.<vid>` while wired-only VLANs are
+  hardware-switched inside `br-lan`. If `br-lan` already has non-`uow`
+  `bridge-vlan` sections or another UCI section uses `br-lan` directly,
+  `bridge-vlan` management is skipped with a note (while preserving
+  `br-lan.<vid>` Wi-Fi VLAN ports if `vlan_filtering=1` is already active).
+  The known uplink port is never removed from `br-lan` or VLAN 1.
 - `uow*` (`uow<vid>`, `uowvlan<vid>`, `uowbv<vid>`) sections are deleted
-  again when the VLAN goes away, and disabling `switch.vlan.status` reverts
-  `br-lan` (`vlan_filtering` removed, `network.lan` back on `br-lan`, Wi-Fi
-  bridges back on `<port>.<vid>`).
+  again when the VLAN goes away, and disabling `switch.vlan.status` or
+  returning all downlink ports to VLAN 1 reverts `br-lan` (`vlan_filtering`
+  removed, `network.lan` back on `br-lan`, Wi-Fi bridges back on
+  `<port>.<vid>`).
 
 ### Not built
 
@@ -1037,9 +1042,13 @@ WLAN's network (`ft_iface`, OpenWrt's default).
   floods nothing into that port.
 
 The pair (`uowft0`/`uowfp0`, one per bridge) is made by the daemon at run
-time with netlink and removed when it stops. Every 15 seconds the daemon
-reads hostapd's running configuration again and repairs the port if a
-network reload took it out of the bridge. Translating needs no key.
+time with netlink and removed when it stops. When `ft_iface` is a bridge
+VLAN subinterface (such as `br-lan.1` under `vlan_filtering=1`), the veth
+port attaches to the parent bridge with that VLAN marked PVID + untagged
+while the tap socket stays on `br-lan.1`. Every 15 seconds the daemon reads
+hostapd's running configuration again and repairs the port if a network
+reload took it out of the bridge or recreated the VLAN subinterface.
+Translating needs no key.
 
 **Why this layout.** The other way to do it is to point hostapd at a veth
 of its own (`ft_iface` in the Wi-Fi configuration) and relay between that
