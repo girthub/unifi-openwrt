@@ -1,0 +1,96 @@
+name: Sync Upstream (antoniocosta/unifi-openwrt)
+
+on:
+  schedule:
+    # Run daily at 08:30 UTC (30 min before gale-openwrt's 09:00 UTC upstream-watch.yml)
+    - cron: "30 8 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-unifi-openwrt
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fast-forward main from upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main 2>&1)" || {
+            echo "$out"
+            exit 1
+          }
+          echo "$out"
+
+      - name: Checkout homelab integration branch
+        uses: actions/checkout@v4
+        with:
+          ref: homelab
+          fetch-depth: 0
+
+      - name: Check if main has new commits for homelab
+        id: check
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "homelab is already up to date with origin/main ($(git rev-parse --short origin/main))."
+            echo "needs_merge=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream commits to merge into homelab:"
+            git log --oneline HEAD..origin/main
+            echo "needs_merge=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Go
+        if: steps.check.outputs.needs_merge == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Merge origin/main into homelab and run tests
+        if: steps.check.outputs.needs_merge == 'true'
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          UP_SHA="$(git rev-parse --short origin/main)"
+          if ! git merge --no-edit origin/main -m "Merge upstream/main (${UP_SHA}) into homelab"; then
+            git merge --abort || true
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_sha=${UP_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          go vet ./...
+          go test -count=1 ./...
+          git push origin homelab
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+          echo "Successfully merged upstream/main (${UP_SHA}) into homelab and pushed."
+
+      - name: Open issue on merge conflict
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          TITLE="Upstream sync conflict merging main (${UP_SHA}) into homelab"
+          EXISTING="$(gh issue list --state open --search "in:title \"Upstream sync conflict\"" --json number --jq '.[0].number // empty')"
+          BODY="Automated merge of \`origin/main\` (\`${UP_SHA}\`) into \`homelab\` hit a merge conflict. Resolve manually and push \`homelab\`.\n\nWorkflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
+          exit 1
