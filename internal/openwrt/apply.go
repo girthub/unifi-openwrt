@@ -148,6 +148,19 @@ func liveApplyScript(ops []translate.Op, changed []translate.ACL, keep []string,
 	return batch, strings.Replace(script, wifiReload+"\n", block, 1), nil
 }
 
+// needsBridgeWifiReload reports whether ops change bridge VLAN filtering or
+// network.lan.device (for example br-lan <-> br-lan.1). On OpenWrt 25.12,
+// netifd drops default-network AP interfaces from the bridge across that
+// transition unless wifi reload runs after /etc/init.d/network reload settles.
+func needsBridgeWifiReload(ops []translate.Op) bool {
+	for _, op := range ops {
+		if op.Key == "network.lan.device" || (strings.HasPrefix(op.Key, "network.") && strings.HasSuffix(op.Key, ".vlan_filtering")) {
+			return true
+		}
+	}
+	return false
+}
+
 // applyScript builds the uci batch and the shell script for Apply.
 func applyScript(ops []translate.Op, rollback time.Duration, id string) (string, string, error) {
 	batch, err := UCIBatch(ops)
@@ -159,7 +172,7 @@ func applyScript(ops []translate.Op, rollback time.Duration, id string) (string,
 		p, _, _ := strings.Cut(op.Key, ".")
 		pkgs[p] = true
 	}
-	hasNet := pkgs["network"]
+	bridgeWifi := pkgs["network"] && needsBridgeWifiReload(ops)
 	var backup, restore, commit, reload []string
 	for _, p := range []string{"wireless", "system", "network"} {
 		if !pkgs[p] {
@@ -170,16 +183,20 @@ func applyScript(ops []translate.Op, rollback time.Duration, id string) (string,
 		commit = append(commit, "uci commit "+p)
 		switch p {
 		case "wireless":
-			if !hasNet {
+			if !bridgeWifi {
 				reload = append(reload, wifiReload)
 			}
 		case "system":
 			reload = append(reload, "/etc/init.d/system reload; /etc/init.d/sysntpd restart")
 		case "network":
-			// detached: the reload may drop this SSH session. Reload Wi-Fi
-			// after netifd settles so AP interfaces re-attach to rebuilt
-			// bridges (for example br-lan <-> br-lan.1 under vlan_filtering=1).
-			reload = append(reload, `(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload; sleep 3; `+wifiReload+`) </dev/null >/dev/null 2>&1 &`)
+			// detached: the reload may drop this SSH session. When changing
+			// vlan_filtering or network.lan.device, reload Wi-Fi after netifd
+			// settles so AP interfaces re-attach to the rebuilt bridge.
+			if bridgeWifi {
+				reload = append(reload, `(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload; sleep 3; `+wifiReload+`) </dev/null >/dev/null 2>&1 &`)
+			} else {
+				reload = append(reload, "(sleep 1; /etc/init.d/network reload) </dev/null >/dev/null 2>&1 &")
+			}
 		}
 		delete(pkgs, p)
 	}

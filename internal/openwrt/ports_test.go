@@ -282,18 +282,30 @@ func TestPortNumberingStableAcrossCableMove(t *testing.T) {
 	if got, want := onLan4.DownlinkPorts(), map[int]string{1: "lan1", 2: "lan2", 3: "lan3"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("gateway on lan4 DownlinkPorts = %v, want %v", got, want)
 	}
-	rows, _ := onLan4.Fields(nil, CfgInfo{}, nil)["port_table"].([]map[string]any)
+
+	// Plain AP without RearUplink: port_table keeps the active uplink first
+	// (1 Main lan1, 2 Secondary wan) even when a down wan port is present.
+	plain := &Snapshot{
+		MAC: "02:00:00:00:00:01", Gateway: "192.0.2.1",
+		ARP: map[string]string{"02:00:00:00:00:fe": "192.0.2.1"},
+		Ports: []Port{
+			{Name: "wan", MAC: "02:00:00:00:00:01", Up: false, BridgePort: 1},
+			{Name: "lan1", MAC: "02:00:00:00:00:02", Up: true, Speed: 1000, BridgePort: 2},
+		},
+		FDB: []FDBEntry{{MAC: "02:00:00:00:00:fe", Port: 2, Age: 1}},
+	}
+	rows, _ := plain.Fields(nil, CfgInfo{}, nil)["port_table"].([]map[string]any)
 	var got []any
 	for _, r := range rows {
-		got = append(got, r["port_idx"], r["ifname"], r["is_uplink"])
+		got = append(got, r["port_idx"], r["name"], r["ifname"], r["is_uplink"])
 	}
-	want := []any{1, "lan1", false, 2, "lan2", false, 3, "lan3", false, 4, "lan4", true}
+	want := []any{1, "Main", "lan1", true, 2, "Secondary", "wan", false}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("gateway on lan4 port_table = %v, want %v", got, want)
+		t.Fatalf("plain AP port_table = %v, want %v", got, want)
 	}
 
 	// Dedicated wan jack with RearUplink=5: moving uplink cable from wan to lan1
-	// still keeps lan2 on port 2 and wan on port 5.
+	// still keeps lan2 on port 2 and wan on port 5 in DownlinkPorts.
 	iw := &Snapshot{
 		RearUplink: 5, MAC: "02:00:00:00:00:01", Gateway: "192.0.2.1",
 		ARP: map[string]string{"02:00:00:00:00:fe": "192.0.2.1"},

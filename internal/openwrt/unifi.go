@@ -70,11 +70,11 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	m["system-stats"] = map[string]any{"cpu": fmt.Sprintf("%.1f", cpu), "mem": fmt.Sprintf("%.1f", mem), "uptime": fmt.Sprintf("%d", s.Uptime)}
 
 	// The uplink port becomes eth0 (a U7PG2 reports a single eth interface).
-	numbered := s.numberedPorts()
+	phys := s.physPorts()
 	if p := s.uplinkPort(); p != nil {
 		m["if_table"] = []map[string]any{{
 			"name": "eth0", "mac": s.MAC, "ip": s.IP, "netmask": s.Netmask, "up": p.Up,
-			"speed": p.Speed, "full_duplex": p.FullDuplex, "num_port": max(1, len(numbered)),
+			"speed": p.Speed, "full_duplex": p.FullDuplex, "num_port": max(1, len(phys)),
 			"rx_bytes": p.RxBytes, "tx_bytes": p.TxBytes, "rx_packets": p.RxPkts, "tx_packets": p.TxPkts,
 			// The controller merges this row into the stored uplink
 			// (XCfthFC.getUpdatedUplink), so after a mesh spell the old
@@ -88,29 +88,30 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	// controller keeps port_idx/media/poe/speed_caps and shows the row as
 	// port_stats (gliBtHTTrWRd, docs/internals.md). An in-wall model numbers
 	// its front ports from 1 and the rear uplink jack last (RearUplink).
-	if len(numbered) > 0 {
-		up := s.uplinkPort()
-		rear := s.RearUplink > 0 && up != nil
+	if len(phys) > 0 {
+		rear := s.RearUplink > 0 && s.uplinkPort() != nil
 		var rows []map[string]any
-		for _, np := range numbered {
-			p := np.port
-			idx := np.idx
-			name := "Main"
-			if idx == 2 {
+		for i, p := range phys {
+			idx, name := i+1, "Main"
+			if i == 1 {
 				name = "Secondary"
-			} else if idx > 2 {
-				name = fmt.Sprintf("Port %d", idx)
+			} else if i > 1 {
+				name = fmt.Sprintf("Port %d", i+1)
 			}
-			if rear && idx == s.RearUplink {
-				name = "PoE In + Data"
+			if rear && i == 0 {
+				idx, name = s.RearUplink, "PoE In + Data"
 			} else if rear {
+				idx = i // front ports from 1; more ports than the model has go after the uplink
+				if i >= s.RearUplink {
+					idx = i + 1
+				}
 				name = fmt.Sprintf("Port %d", idx)
 			}
 			speed := p.Speed
 			if !p.Up || speed < 0 {
 				speed = 0
 			}
-			uplink := up != nil && p.Name == up.Name && p.Up
+			uplink := i == 0 && p.Up
 			row := map[string]any{
 				"port_idx": idx, "name": name, "media": "GE", "ifname": p.Name,
 				"poe_caps": 0, "port_poe": false, "speed_caps": 1048623, // 10/100/1000, autoneg
@@ -132,9 +133,11 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 			}
 			rows = append(rows, row)
 		}
-		sort.SliceStable(rows, func(a, b int) bool { return rows[a]["port_idx"].(int) < rows[b]["port_idx"].(int) })
+		if rear {
+			sort.SliceStable(rows, func(a, b int) bool { return rows[a]["port_idx"].(int) < rows[b]["port_idx"].(int) })
+		}
 		m["port_table"] = rows
-		m["has_eth1"] = len(numbered) > 1
+		m["has_eth1"] = len(phys) > 1
 		// lldp_table: the neighbours lldpd hears, on the ports as numbered
 		// above. A neighbour on anything else (a bridge, a VLAN) is left out.
 		var lldp []map[string]any
@@ -494,6 +497,24 @@ func (s *Snapshot) portMACs(port, vlan int) []map[string]any {
 	return rows
 }
 
+// physPorts: the physical Ethernet ports, the uplink port first. Virtual
+// devices (no MAC: teql0 and the like) are left out.
+func (s *Snapshot) physPorts() []Port {
+	up := s.uplinkPort()
+	var out []Port
+	if up != nil {
+		out = append(out, *up)
+	}
+	for i := range s.Ports {
+		p := &s.Ports[i]
+		if p == up || p.MAC == "" || strings.HasPrefix(p.Name, "teql") {
+			continue
+		}
+		out = append(out, *p)
+	}
+	return out
+}
+
 func pct(a, b int64) int {
 	if b <= 0 || a < 0 {
 		return 0
@@ -725,9 +746,9 @@ func (s *Snapshot) numberedPorts() []numberedPort {
 }
 
 // DownlinkPorts maps UniFi port_idx -> OpenWrt netdev name for non-uplink
-// physical Ethernet ports, using the same stable numbering as port_table.
-// Returns nil when the uplink port is not known explicitly or from the
-// gateway's FDB.
+// physical Ethernet ports using fixed physical numbering (numberedPorts) so
+// controller port settings do not shift across uplink cable moves. Returns nil
+// when the uplink port is not known explicitly or from the gateway's FDB.
 func (s *Snapshot) DownlinkPorts() map[int]string {
 	up := s.knownUplinkPort()
 	if up == nil {

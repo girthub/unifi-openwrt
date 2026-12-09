@@ -185,6 +185,23 @@ func TestApplyScriptNetworkReloadsWifiAfterNetifd(t *testing.T) {
 		t.Fatalf("wireless+network rollback must run wifi after network reload:\n%s", rbBoth)
 	}
 
+	// Plain network-only change (e.g. IP address or DNS): must NOT reload Wi-Fi.
+	_, scPlainNet, err := applyScript([]translate.Op{
+		{Key: "network.lan.ipaddr", Value: "192.0.2.20"},
+		{Key: "network.lan.dns", List: []string{"192.0.2.1"}},
+	}, time.Minute, "NET0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainPlainNet := scPlainNet[strings.Index(scPlainNet, "\nRB\n"):]
+	rbPlainNet := scPlainNet[strings.Index(scPlainNet, "<<'RB'\n")+7 : strings.Index(scPlainNet, "\nRB\n")]
+	if strings.Contains(mainPlainNet, "wifi") || strings.Contains(rbPlainNet, "wifi") {
+		t.Fatalf("plain network IP/DNS change must not reload Wi-Fi:\n%s", scPlainNet)
+	}
+	if !strings.Contains(mainPlainNet, "(sleep 1; /etc/init.d/network reload) </dev/null >/dev/null 2>&1 &") {
+		t.Fatalf("plain network IP/DNS change missing detached network reload:\n%s", mainPlainNet)
+	}
+
 	// RollbackNow must also wait for network reload before restarting wifi when network was backed up.
 	rbNow := rollbackNowScript("NET3")
 	if !strings.Contains(rbNow, `(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload; sleep 3; wifi) </dev/null >/dev/null 2>&1 &`) {
